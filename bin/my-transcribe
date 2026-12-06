@@ -145,7 +145,13 @@ def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
         sys.exit(1)
 
     models = list(models or [DEFAULT_GEMINI_MODEL])
-    client = genai.Client(api_key=api_key)
+    # Pin the API version: the SDK's default moved from v1beta to v1, and
+    # preview models (like the default gemini-3-flash-preview) are only
+    # served on v1beta, so the default now fails with a 404.
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
 
     if prompt_file:
         prompt = prompt_file.read_text(encoding="utf-8").strip()
