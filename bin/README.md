@@ -2,6 +2,25 @@
 
 Personal utility scripts managed via dotfiles.
 
+## Updating
+
+Python scripts run through uv, so there's no pip or virtualenv to maintain.
+Scripts with packages have a committed lock file (`<script>.lock`), so their
+versions never change by themselves, not even after a cache clear or on a new
+Mac. Update on purpose, run the script once, then commit the lock:
+
+```fish
+uv lock --script --upgrade bin/my-transcribe   # newest allowed versions
+bin/my-transcribe --help                        # installs them; check it still works
+git revert HEAD                                 # if an upgrade broke it, after committing
+```
+
+| What | Update with |
+| --- | --- |
+| A script's packages (`my-transcribe`, `my-youtube-subtitles`, `my-reddit-to-json`) | `uv lock --script --upgrade bin/<script>` |
+| Tools on `$PATH` (`edge-tts` for `my-narrate`) | `uv tool upgrade --all` |
+| uv's own Pythons (bug-fix releases) | `uv python upgrade` |
+
 Both `my-transcribe` and `my-youtube-subtitles` support two engines: Whisper
 (local, offline, default) and Gemini (cloud). See shared setup below.
 
