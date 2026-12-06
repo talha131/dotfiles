@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 WHISPER_MODEL = os.path.expanduser("~/.local/share/whisper-cpp/ggml-large-v3-turbo.bin")
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 
 HELP_TEXT = """\
 Transcribe audio files to text.
@@ -31,6 +32,11 @@ Setup:
 
 Language: free-form string via --language (e.g. "English", "a mix of Urdu
   and English"). Defaults to a mix of Urdu and English.
+
+Model: --model, else $GEMINI_MODEL, else gemini-3-flash-preview. Give a
+  comma-separated list (e.g. "gemini-3-flash-preview,gemini-2.5-flash") to
+  move to the next model when one runs out of quota (HTTP 429), such as the
+  free-tier daily limit.
 
 --- Whisper engine (local, default) ---
 
@@ -62,7 +68,43 @@ def build_prompt(language):
     )
 
 
-def transcribe_gemini(file_path, language=None):
+def parse_models(value):
+    """Split a comma-separated model list ("a,b,c") into ["a", "b", "c"]."""
+    models = [m.strip() for m in value.split(",") if m.strip()]
+    if not models:
+        print("Error: no Gemini model given.", file=sys.stderr)
+        sys.exit(1)
+    return models
+
+
+def generate(client, models, contents, config):
+    """Call Gemini, moving to the next model in `models` on a 429.
+
+    A 429 means the model's quota (e.g. the free-tier daily limit) is used
+    up, so retrying the same model is pointless. The exhausted model is
+    dropped from the shared `models` list, so later calls in this run start
+    from the model that still has quota.
+    """
+    from google.genai import errors
+
+    while True:
+        model = models[0]
+        try:
+            return client.models.generate_content(
+                model=model, contents=contents, config=config,
+            )
+        except errors.APIError as e:
+            if e.code == 429 and len(models) > 1:
+                print(
+                    f"{model} is out of quota (429); switching to {models[1]}.",
+                    file=sys.stderr,
+                )
+                models.pop(0)
+                continue
+            raise
+
+
+def transcribe_gemini(file_path, language=None, models=None):
     from google import genai
     from google.genai import types
 
@@ -71,6 +113,7 @@ def transcribe_gemini(file_path, language=None):
         print("Error: Please set the GEMINI_API_KEY environment variable.")
         sys.exit(1)
 
+    models = list(models or [DEFAULT_GEMINI_MODEL])
     client = genai.Client(api_key=api_key)
 
     print(f"Uploading {file_path.name}...")
@@ -78,14 +121,15 @@ def transcribe_gemini(file_path, language=None):
 
     prompt = build_prompt(language)
     lang_display = language if language else "Urdu/English mix"
-    print(f"Transcribing with Gemini 3 Flash ({lang_display})... (this may take a minute)")
+    print(f"Transcribing with {models[0]} ({lang_display})... (this may take a minute)")
 
     # Default output cap is 8192 tokens — enough for ~10 min of dense Urdu
     # but truncates longer audio silently. 65536 is the model's max and
     # covers 8+ hours of transcription, well past the 9.5 hour audio input
     # limit Gemini enforces anyway.
-    response = client.models.generate_content(
-        model="gemini-3-flash-preview",
+    response = generate(
+        client,
+        models,
         contents=[prompt, audio_file],
         config=types.GenerateContentConfig(max_output_tokens=65536),
     )
@@ -260,7 +304,15 @@ def main():
         default="whisper",
         help="Transcription engine to use (default: whisper)",
     )
+    parser.add_argument(
+        "--model", "-m",
+        help="Gemini only: model, or comma-separated fallback list tried in order "
+             "on quota errors (default: $GEMINI_MODEL or " + DEFAULT_GEMINI_MODEL + ")",
+    )
     args = parser.parse_args()
+
+    if args.model and args.engine != "gemini":
+        parser.error("--model only applies to the gemini engine")
 
     file_path = Path(args.audio_file)
     if not file_path.exists():
@@ -271,7 +323,10 @@ def main():
         if args.engine == "whisper":
             text = transcribe_whisper(file_path, language=args.language)
         else:
-            text = transcribe_gemini(file_path, language=args.language)
+            models = parse_models(
+                args.model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+            )
+            text = transcribe_gemini(file_path, language=args.language, models=models)
 
         # Check before opening: open(..., "w") truncates immediately, so an
         # empty result (Gemini's response.text is None when it returns no

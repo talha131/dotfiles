@@ -42,6 +42,7 @@ SRT/VTT). The output is saved as a `.txt` file next to the original audio
 
 ```
 my-transcribe <audio_file> [--engine gemini|whisper] [--language <language>]
+              [--model <model>[,<fallback>...]]
 my-transcribe --help
 ```
 
@@ -49,11 +50,16 @@ my-transcribe --help
 defaults to Urdu/English mix). Whisper takes language codes (e.g. `en`, `ur`,
 `auto`, defaults to auto-detect).
 
+**Model (Gemini only):** `--model`, else `$GEMINI_MODEL`, else
+`gemini-3-flash-preview`. A comma-separated list moves to the next model when
+one runs out of quota (HTTP 429), e.g. the free-tier daily limit.
+
 **Examples:**
 
 ```bash
 my-transcribe lecture.mp3
 my-transcribe interview.m4a -l "English"
+my-transcribe lecture.mp3 -e gemini -m gemini-3-flash-preview,gemini-2.5-flash
 my-transcribe lecture.mp3 -e whisper
 my-transcribe lecture.mp3 -e whisper -l ur
 ```
