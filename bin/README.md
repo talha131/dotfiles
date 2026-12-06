@@ -81,6 +81,8 @@ it replaces `--language`, so put the language in the file.
 **Model (Gemini only):** `--model`, else `$GEMINI_MODEL`, else
 `gemini-3-flash-preview`. A comma-separated list moves to the next model when
 one runs out of quota (HTTP 429), e.g. the free-tier daily limit.
+When the last model runs out, it lists the models this key can use for
+transcription, to pick another with `-m`.
 Server errors (e.g. 503 overloaded) and empty answers are retried on the same
 model with backoff (5s, 10s, 20s, 40s) before giving up.
 

@@ -56,6 +56,8 @@ Model: --model, else $GEMINI_MODEL, else gemini-3-flash-preview. Give a
   comma-separated list (e.g. "gemini-3-flash-preview,gemini-2.5-flash") to
   move to the next model when one runs out of quota (HTTP 429), such as the
   free-tier daily limit.
+  When the last one runs out, the models this key can transcribe with are
+  listed, to pick another.
 
 --- Whisper engine (local, default) ---
 
@@ -118,6 +120,8 @@ def generate(client, models, contents, config):
                 model=model, contents=contents, config=config,
             )
         except errors.APIError as e:
+            if e.code == 429:
+                OUT_OF_QUOTA.add(model)
             if e.code == 429 and len(models) > 1:
                 print(
                     f"{model} is out of quota (429); switching to {models[1]}.",
@@ -126,6 +130,8 @@ def generate(client, models, contents, config):
                 models.pop(0)
                 retries = 0
                 continue
+            if e.code == 429:
+                print_model_choices(client, model)
             if e.code not in RETRY_STATUS_CODES or retries >= MAX_RETRIES:
                 raise
             reason = f"HTTP {e.code}"
@@ -145,6 +151,47 @@ def generate(client, models, contents, config):
             file=sys.stderr,
         )
         time.sleep(delay)
+
+
+# Models that can generate text but can't transcribe audio: speech output,
+# image and music generation, agents, open-weight Gemma, etc.
+NOT_FOR_TRANSCRIPTION = re.compile(
+    r"tts|image|banana|lyria|robotics|computer-use|customtools|antigravity"
+    r"|deep-research|gemma|embedding|live|native-audio"
+)
+
+
+# Every model that returned a 429 in this run, so the suggestions skip them.
+OUT_OF_QUOTA = set()
+
+
+def print_model_choices(client, exhausted):
+    """After a final 429, list the models that could be tried with -m instead.
+
+    Free-tier quotas are per model, so another model usually still works.
+    The API can't say how much quota each has left, so this lists candidates.
+    """
+    try:
+        names = sorted(
+            m.name.removeprefix("models/")
+            for m in client.models.list()
+            if "generateContent" in (m.supported_actions or [])
+            and not NOT_FOR_TRANSCRIPTION.search(m.name)
+        )
+    except Exception as e:  # never hide the 429 behind a listing failure
+        print(f"(Couldn't list available models: {e})", file=sys.stderr)
+        return
+    others = [n for n in names if n not in OUT_OF_QUOTA]
+    print(
+        f"\n{exhausted} is out of quota. Each model has its own quota, so try "
+        "another with -m (a comma-separated list falls through in order).\n"
+        "Models available to this key that can transcribe:",
+        file=sys.stderr,
+    )
+    for name in others:
+        print(f"  {name}", file=sys.stderr)
+    if others:
+        print(f"\nFor example: -m {','.join(others[:2])}\n", file=sys.stderr)
 
 
 def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
