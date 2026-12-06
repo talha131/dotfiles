@@ -330,3 +330,98 @@ my-pcloud-upload ~/Pictures/trip/*.jpg > links.tsv
 - **Bulk:** all files go up in one `rclone copy` (4 parallel transfers).
   Concurrent runs may push a folder slightly past the limit; harmless.
 - Requires `rclone` with a `pcloud:` remote.
+
+---
+
+## my-narrate
+
+Narrates markdown (or plain text) to MP3 in up to three voices. The MP3 is
+saved next to the source (e.g. `reading.md` → `reading.mp3`). Built for lecture
+readings, but it knows nothing about any course.
+
+### Usage
+
+```
+my-narrate <file.md> [<file.md> ...] [--srt] [--dry-run] [--cast auto|solo|parts|issues|roles]
+           [--voice V | --voices A,B,C] [--split-sentences] [--pause S] [--engine edge|say]
+my-narrate --list-voices [--engine say]
+my-narrate --help
+```
+
+```fish
+my-narrate reading.md
+my-narrate *.md --dry-run
+my-narrate reading.md --srt                       # also reading.srt, e.g. for captions
+my-narrate steps.md --voice en-US-AvaNeural --split-sentences --pause 1.0
+```
+
+### Behaviour
+
+- **Never overwrites.** A taken name becomes `reading (2).mp3`. The MP3 is
+  built in a temp folder and moved into place only when complete.
+- **Several files:** each is reported on its own; a failure doesn't stop the
+  rest, and the exit status is `1` if any failed.
+- **Checks itself.** A silent or truncated MP3 looks fine on disk, so it
+  prints a `WARNING` if a voice never or barely speaks, if the MP3 is shorter
+  than the narration, or if it is near silent (normal is about -21 dB). It also
+  prints the last spoken line, which should be the source's last paragraph.
+
+### Voices and casts
+
+`en-US-AndrewNeural` (seat one, and the heading voice), `en-US-BrianNeural`,
+`en-US-AvaNeural` — chosen by ear from an audition of eight; the British and
+newsreader voices were rejected. Don't change them without auditioning
+replacements the same way (`--sections 2,3 --limit 7 --suffix demo`).
+
+A change of voice always tracks structure, never chance:
+
+| Cast | The voice changes |
+| --- | --- |
+| `roles` | by job: headings, the diagnosis, and the **What you can do** advice |
+| `issues` | at every heading below the title |
+| `auto` (default) | tries `roles`, then `issues`; the first that uses every voice wins |
+
+`roles` needs the "What you can do" marker; without it the third voice never
+speaks, which is why `auto` exists. A document with only a title heading gives
+`issues` nothing to rotate on, so one voice reads it all (the check warns).
+
+### Markup
+
+```markdown
+type {{ur-PK-UzmaNeural: استاد جی dot app}} into the address bar
+
+<!-- no-audio -->
+Speaker notes, a bibliography: anything for a reader, not a listener.
+<!-- /no-audio -->
+```
+
+Put the whole phrase inside a voice span: no English voice has the Urdu
+dental ت, and edge-tts has no SSML or phoneme tags, so another voice is the
+only lever. An unclosed `no-audio` skips to the end of the file (the block
+count drops, and the "ends with" line shows it).
+
+### Things learned the hard way
+
+- **Gaps are real silence,** spliced between separately synthesised blocks;
+  without them a list of four things reads as one run-on sentence. List items
+  are one block each, even on consecutive lines.
+- **Leave the rate alone.** Slowing a neural voice is what makes it robotic.
+  Use `--pause` for breathing room; the voice adds its own breath, so
+  `--pause 1.0` lands near 1.5s. If you must set a rate, write `--rate=-15%`.
+
+### Setup
+
+```fish
+brew install ffmpeg
+uv tool install --managed-python edge-tts
+```
+
+The voices live on Microsoft's servers, so it needs internet but nothing
+downloads. `--managed-python` builds edge-tts on uv's own Python; the earlier
+pipx install broke when Homebrew upgraded Python 3.14 → 3.15 and removed 3.14.
+
+**Every file fails with a 403** (`WSServerHandshakeError: 403`): Microsoft
+tightened the handshake and the installed edge-tts is too old. Nothing local
+broke. The script says so; the fix is `uv tool upgrade edge-tts` (it happened
+on 2026-10-14). Get newer, don't pin older. Test edge-tts alone with
+`edge-tts --voice en-US-AndrewNeural --text test --write-media /tmp/probe.mp3`.
