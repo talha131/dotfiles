@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- `make schedule` in ~/pCloud copies this into ~/Library/LaunchAgents.
+     Edit this file in the dotfiles repo, then re-run `make schedule`.
+     Script edits need no reinstall: launchd runs the repo copy directly. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.pcloud-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/talha/Developer/dotfiles/pcloud/pcloud-sync.sh</string>
+    <string>all</string>
+  </array>
+
+  <!-- Every 5 hours. If the Mac was asleep, it runs once on wake. -->
+  <key>StartInterval</key>
+  <integer>18000</integer>
+
+  <!-- Also run once at login / when the schedule is installed. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <!-- Only catches crashes of the script itself; rclone output goes to sync.log. -->
+  <key>StandardOutPath</key>
+  <string>/Users/talha/Library/Logs/pcloud-sync/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/talha/Library/Logs/pcloud-sync/launchd.log</string>
+</dict>
+</plist>
