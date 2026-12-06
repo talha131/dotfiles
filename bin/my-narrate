@@ -7,6 +7,7 @@
 
     my-narrate reading.md                 # writes reading.mp3 next to it
     my-narrate *.md                       # several at once
+    my-narrate reading.md --srt           # also reading.srt, e.g. for captions
     my-narrate reading.md --dry-run       # say what would happen, change nothing
 
 The markdown is the source of truth. Edit it, rerun this, get fresh audio.
@@ -15,6 +16,11 @@ gaps are real silence, so a list of separate points does not run together.
 
 Nothing is overwritten. If reading.mp3 exists the new file is reading (2).mp3.
 A file that fails is reported and the rest still run; the exit code is 1.
+
+Each MP3 is checked before it is reported: a WARNING is printed if a voice
+never speaks or barely speaks, if the MP3 is shorter than the narration (it
+was truncated), or if it is near silent. The last spoken line is printed too;
+it should be the last paragraph of the source.
 
 Engines:
 
@@ -137,6 +143,9 @@ DEFAULT_VOICES = {
 }
 
 SUFFIXES = {".md", ".markdown", ".txt"}
+
+# Narration normally averages about -21 dB. Far below that, the MP3 is silent.
+SILENT_BELOW_DB = -40
 
 
 @dataclass
@@ -563,15 +572,19 @@ def narrate(markdown: Path, args: argparse.Namespace) -> None:
             tally[name] = tally.get(name, 0) + 1
     for name, share in tally.items():
         print(f"    {name:<32} {share} segments")
+    for warning in voice_warnings(voices, tally):
+        print(f"  WARNING: {warning}")
 
+    suffixes = [".mp3", ".srt"] if args.srt else [".mp3"]
     stem = markdown.stem + (f".{args.suffix}" if args.suffix else "")
-    stem = free_stem(markdown.parent, stem, [".mp3", ".srt"])
+    stem = free_stem(markdown.parent, stem, suffixes)
     out = markdown.parent / f"{stem}.mp3"
-    srt = markdown.parent / f"{stem}.srt"
+    srt = markdown.parent / f"{stem}.srt" if args.srt else None
 
     if args.dry_run:
         print(f"  would write {out}")
-        print(f"  would write {srt}")
+        if srt:
+            print(f"  would write {srt}")
         return
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -656,15 +669,69 @@ def narrate(markdown: Path, args: argparse.Namespace) -> None:
         run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
              "-i", str(listing), "-c:a", "libmp3lame", "-b:a", MP3_BITRATE, "-ac", "1",
              "-metadata", f"title={title}", str(made)])
-        write_srt(subtitles, work / "out.srt")
+        problems = audio_warnings(made, clock)
 
         shutil.move(str(made), out)
-        shutil.move(str(work / "out.srt"), srt)
+        if srt:
+            write_srt(subtitles, srt)
 
     minutes, seconds = divmod(round(clock), 60)
     size = out.stat().st_size / 1_000_000
     print(f"  wrote {out}  ({minutes}m {seconds}s, {size:.1f} MB)")
-    print(f"  wrote {srt}")
+    if srt:
+        print(f"  wrote {srt}")
+    # An unclosed no-audio marker or a parsing slip shows up here: this should
+    # be the last paragraph of the source.
+    ending = spoken[-1] if len(spoken[-1]) <= 70 else spoken[-1][:67] + "..."
+    print(f"  ends with: {ending}")
+    for warning in problems:
+        print(f"  WARNING: {warning}")
+
+
+def voice_warnings(voices: list[str], tally: dict[str, int]) -> list[str]:
+    """Flag a cast that leaves a voice silent or barely used.
+
+    A lopsided split usually means the rotation missed a level of headings,
+    or the document has no headings below the title to rotate on.
+    """
+    if len(voices) < 2:
+        return []
+    short = lambda name: name.split("-")[-1].replace("Neural", "")  # noqa: E731
+    silent = [short(name) for name in voices if not tally.get(name)]
+    if silent:
+        return [f"{', '.join(silent)} never speak{'s' if len(silent) == 1 else ''}; "
+                "the document may have no headings below the title to rotate on"]
+    total = sum(tally.get(name, 0) for name in voices)
+    fair = total / len(voices)
+    thin = [short(name) for name in voices if tally[name] < fair / 2]
+    if thin:
+        return [f"lopsided cast, {', '.join(thin)} barely speak{'s' if len(thin) == 1 else ''}; "
+                "the rotation may have missed a level of headings"]
+    return []
+
+
+def mean_volume(path: Path) -> float | None:
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+         "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True)
+    match = re.search(r"mean_volume: (-?[\d.]+) dB", result.stderr)
+    return float(match.group(1)) if match else None
+
+
+def audio_warnings(mp3: Path, expected: float) -> list[str]:
+    """Catch a silent or truncated MP3, which looks fine on disk."""
+    warnings = []
+    actual = duration_of(mp3)
+    if abs(actual - expected) > 2:
+        warnings.append(f"MP3 is {actual:.0f}s long but the narration adds up to "
+                        f"{expected:.0f}s; it may be truncated")
+    volume = mean_volume(mp3)
+    if volume is None or volume < SILENT_BELOW_DB:
+        level = "unknown" if volume is None else f"{volume:.1f} dB"
+        warnings.append(f"mean volume is {level} (normal is about -21 dB); "
+                        "the MP3 may be silent")
+    return warnings
 
 
 def main() -> int:
@@ -689,6 +756,8 @@ def main() -> int:
     parser.add_argument("--limit", type=int, help="stop after this many blocks")
     parser.add_argument("--suffix", help="extra tag in the output filename")
     parser.add_argument("--workers", type=int, default=8, help="blocks synthesised at once")
+    parser.add_argument("--srt", action="store_true",
+                        help="also write a timed .srt (each cue names its voice), e.g. for captions")
     parser.add_argument("--dry-run", action="store_true",
                         help="say what would happen and change nothing")
     parser.add_argument("--list-voices", action="store_true")
