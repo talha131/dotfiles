@@ -84,6 +84,19 @@ end
 An optional `SessionEnd` hook parks every session on exit. It is off by
 default. See [`claude/CLAUDE.md`](claude/CLAUDE.md).
 
+## pcloud → `~/pCloud/Makefile` + launchd
+
+Needs `rclone` (`brew install rclone`) with a `pcloud:` remote (`rclone config`).
+
+```fish
+mkdir -p ~/pCloud
+ln -s ~/Developer/dotfiles/pcloud/Makefile  ~/pCloud/Makefile
+make -C ~/pCloud schedule   # installs the 5-hourly launchd job and runs it once
+```
+
+The plist is **copied**, not symlinked, so rerun `make schedule` after editing
+it. See [`pcloud/CLAUDE.md`](pcloud/CLAUDE.md).
+
 ## bin → on `$PATH` (no symlink)
 
 `bin/` is **not** symlinked; `fish/config.fish` adds it to `$PATH` with
