@@ -394,7 +394,17 @@ def choose_cast(blocks: list[Block], voices: list[str]) -> str:
 def run(cmd: list[str]) -> None:
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(f"{cmd[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+        output = result.stderr.strip() or result.stdout.strip()
+        if cmd[0] == "edge-tts" and "403" in output:
+            # Microsoft periodically tightens the handshake on the voice
+            # endpoint, and every voice stops at once. Nothing local broke:
+            # the installed edge-tts became too old. Get newer, don't pin older.
+            raise RuntimeError(
+                "edge-tts was refused with a 403. Microsoft has probably changed "
+                "its handshake and edge-tts is out of date. Run:\n"
+                "      uv tool upgrade edge-tts\n"
+                "  then rerun this file.")
+        raise RuntimeError(f"{cmd[0]} failed: {output}")
 
 
 def speak_edge(text: str, out: Path, voice: str, rate: str) -> None:
