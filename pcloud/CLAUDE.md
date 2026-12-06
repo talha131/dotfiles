@@ -1,11 +1,4 @@
-# pcloud/ — all pCloud tooling
-
-All pCloud-related tools live here. User-facing docs: `README.md` (keep it in
-sync when behaviour or commands change). Two independent tools:
-
-1. **Backup sync** of `~/pCloud`: everything below up to `my-pcloud-upload`.
-2. **`my-pcloud-upload`**: Public Folder share links. See its section at the end.
-
+# pcloud/ — rclone backup of ~/pCloud to pCloud
 
 `~/pCloud` is a local folder whose layout mirrors pCloud (`~/pCloud/X/Y` →
 `pcloud:X/Y`). It holds only part of what is on pCloud (pCloud has ~217 GB;
@@ -17,7 +10,6 @@ uploads it with rclone (`pcloud:` remote, config at `~/.config/rclone/rclone.con
 | `pcloud-sync.sh`          | Does the work. Modes: `mirror`, `push`, `all`, `check`, plus `--dry-run` | run in place from the repo |
 | `Makefile`                | Manual runs + schedule management (`make` lists targets) | symlink `~/pCloud/Makefile` |
 | `local.pcloud-sync.plist` | launchd agent: runs `pcloud-sync.sh all` every 5 h and at login | **copied** to `~/Library/LaunchAgents` by `make schedule` |
-| `my-pcloud-upload`        | Public Folder uploader (separate tool, see the end)      | symlink `bin/my-pcloud-upload` puts it on `$PATH` |
 
 Editing `pcloud-sync.sh` or `Makefile` takes effect immediately. Editing the
 plist needs `make schedule` (in `~/pCloud`) to reinstall it.
@@ -90,20 +82,3 @@ make dry      # what a sync would change
 make check    # mirrored folders match pCloud
 make errors   # details of the current failure, if any
 ```
-
-## my-pcloud-upload
-
-Uploads files to `pcloud:Public Folder/share-NNN/` and prints verified
-`filedn.com` direct links. It's unrelated to the sync above; the two share only
-the `pcloud:` remote. Usage and behaviour are in `README.md#my-pcloud-upload`.
-
-- It follows the `bin/` script conventions (see `bin/CLAUDE.md`): `uv` script
-  shebang, PEP 723 deps, no extension, and "check dependency drift first" when it
-  breaks. It has no dependencies, so it has no `.lock` file. If you add one, run
-  `uv lock --script pcloud/my-pcloud-upload`.
-- It's on `$PATH` through the **relative** symlink `bin/my-pcloud-upload ->
-  ../pcloud/my-pcloud-upload`. Keep the symlink relative so the repo works
-  wherever it's cloned. Other scripts and Claude sessions call it by name.
-- `PUBLIC_BASE` (the filedn.com URL) is account-specific. The output
-  contract (stdout `path\turl`, stderr `FAILED\t...`, exit 1 on any failure) is
-  relied on by callers, so don't change it casually.
