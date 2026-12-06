@@ -18,7 +18,7 @@ symlink commands. Shell is [fish](https://fishshell.com/); prompt is
 | `fish/`     | fish config, functions, and auto-loaded `conf.d/`             | `~/.config/fish/`                 |
 | `git/`      | git config with split personal/work identity, aliases, helpers | `~/.config/git/`, `~/.gitconfig` |
 | `bin/`      | personal CLI scripts (added to `$PATH` by fish)               | on `$PATH`                        |
-| `pcloud/`   | rclone backup of `~/pCloud` to pCloud: script, Makefile, launchd job | `~/pCloud/Makefile`, `~/Library/LaunchAgents/` |
+| `pcloud/`   | all pCloud tooling: `~/pCloud` backup sync (Makefile, launchd job) and `my-pcloud-upload` | `~/pCloud/Makefile`, `~/Library/LaunchAgents/`, `bin/` symlink |
 
 ## bin scripts
 

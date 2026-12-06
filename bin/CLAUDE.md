@@ -19,6 +19,10 @@ Scripts here are on `$PATH` (added by `fish/config.fish` via
   `uv lock --script bin/<script>` after changing its dependency block.
 - **Executable:** `chmod +x` any new script.
 - **Docs:** document new scripts in `bin/README.md`.
+- **Symlinks into topic folders:** a script that belongs with other tooling
+  lives in that folder, and `bin/` holds a relative symlink to it so it stays
+  on `$PATH`. Currently `my-pcloud-upload -> ../pcloud/my-pcloud-upload`.
+  Docs live with the script (`pcloud/README.md`), not here.
 
 ## When a script breaks: check dependency drift first
 

@@ -1,4 +1,11 @@
-# pcloud — backing up ~/pCloud to pCloud
+# pcloud — everything for pCloud
+
+Two tools, both using rclone's `pcloud:` remote:
+
+- **Backup sync** (`pcloud-sync.sh`, `Makefile`, launchd job): keeps `~/pCloud`
+  uploaded to pCloud. Covered first, below.
+- **[`my-pcloud-upload`](#my-pcloud-upload)**: uploads files to the Public Folder
+  and prints direct share links.
 
 `~/pCloud` holds files that live on pCloud, in the same folder layout:
 `~/pCloud/Books - Libraries/LibraryGeneral` is uploaded to
@@ -107,6 +114,48 @@ that on its own).
 
 If no notification shows up, allow **Script Editor** in System Settings →
 Notifications.
+
+## my-pcloud-upload
+
+Uploads files to the pCloud **Public Folder** and prints a direct
+(hotlinkable) `filedn.com` URL for each. Built to be called by other scripts
+and Claude sessions, e.g. to replace large media in notes with links.
+
+### Usage
+
+```
+my-pcloud-upload [--per-folder N] <file> [<file> ...]
+```
+
+- **stdout:** one `<local path>\t<url>` line per file, in input order —
+  only for files that are uploaded **and** verified (a HEAD request to the
+  public URL must return the local file's size).
+- **stderr:** progress, plus `FAILED\t<local path>\t<reason>` per failure.
+- **Exit status:** `0` only if every file succeeded, else `1`.
+
+```fish
+my-pcloud-upload clip.mp4 diagram.png
+my-pcloud-upload ~/Pictures/trip/*.jpg > links.tsv
+```
+
+### Behaviour
+
+- **Copies, never moves.** Delete local files yourself once the links are in
+  place.
+- **Folders:** files land in `Public Folder/share-NNN/`. When the newest
+  folder holds `--per-folder` files (default 200), the next one is started.
+  Counts are read from pCloud on each run, so there is no local state.
+- **No listings:** every folder it uploads into gets an empty `index.html`
+  (if missing), so the folder URL returns 404 instead of listing its files.
+- **Names:** `<original stem>-<sha256[:8]><ext>`, case and characters kept
+  (e.g. `Talk [dQw4w9WgXcQ].MP4` → `Talk [dQw4w9WgXcQ]-a3f9c2d1.MP4`, served
+  as `Talk%20%5BdQw4w9WgXcQ%5D-a3f9c2d1.MP4`). The hash keeps same-named
+  files from overwriting each other. The same content always maps to the same name,
+  so re-running after a partial failure skips what's already there and
+  returns the same URLs.
+- **Bulk:** all files go up in one `rclone copy` (4 parallel transfers).
+  Concurrent runs may push a folder slightly past the limit; harmless.
+- Requires `rclone` with a `pcloud:` remote.
 
 ## Setting up on a new Mac
 
