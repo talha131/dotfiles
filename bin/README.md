@@ -42,13 +42,17 @@ SRT/VTT). The output is saved as a `.txt` file next to the original audio
 
 ```
 my-transcribe <audio_file> [--engine gemini|whisper] [--language <language>]
-              [--model <model>[,<fallback>...]]
+              [--model <model>[,<fallback>...]] [--prompt-file <file>]
 my-transcribe --help
 ```
 
 **Language:** Gemini takes free-form (e.g. `"a mix of Urdu and English"`,
 defaults to Urdu/English mix). Whisper takes language codes (e.g. `en`, `ur`,
 `auto`, defaults to auto-detect).
+
+**Prompt file (Gemini only):** `--prompt-file rules.txt` sends the file's text
+as the whole prompt instead of the built-in one. Use it for detailed rules;
+it replaces `--language`, so put the language in the file.
 
 **Model (Gemini only):** `--model`, else `$GEMINI_MODEL`, else
 `gemini-3-flash-preview`. A comma-separated list moves to the next model when
@@ -62,6 +66,7 @@ model with backoff (5s, 10s, 20s, 40s) before giving up.
 my-transcribe lecture.mp3
 my-transcribe interview.m4a -l "English"
 my-transcribe lecture.mp3 -e gemini -m gemini-3-flash-preview,gemini-2.5-flash
+my-transcribe lecture.mp3 -e gemini --prompt-file ~/notes/transcribe-rules.txt
 my-transcribe lecture.mp3 -e whisper
 my-transcribe lecture.mp3 -e whisper -l ur
 ```

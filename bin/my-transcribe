@@ -37,6 +37,9 @@ Setup:
 Language: free-form string via --language (e.g. "English", "a mix of Urdu
   and English"). Defaults to a mix of Urdu and English.
 
+Prompt: --prompt-file FILE sends the file's text as the whole prompt instead
+  of the built-in one (use it for detailed rules; it replaces --language).
+
 Model: --model, else $GEMINI_MODEL, else gemini-3-flash-preview. Give a
   comma-separated list (e.g. "gemini-3-flash-preview,gemini-2.5-flash") to
   move to the next model when one runs out of quota (HTTP 429), such as the
@@ -132,7 +135,7 @@ def generate(client, models, contents, config):
         time.sleep(delay)
 
 
-def transcribe_gemini(file_path, language=None, models=None):
+def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
     from google import genai
     from google.genai import types
 
@@ -144,12 +147,19 @@ def transcribe_gemini(file_path, language=None, models=None):
     models = list(models or [DEFAULT_GEMINI_MODEL])
     client = genai.Client(api_key=api_key)
 
+    if prompt_file:
+        prompt = prompt_file.read_text(encoding="utf-8").strip()
+        if not prompt:
+            print(f"Error: prompt file '{prompt_file}' is empty.", file=sys.stderr)
+            sys.exit(1)
+        prompt_display = f"prompt from {prompt_file.name}"
+    else:
+        prompt = build_prompt(language)
+        prompt_display = language if language else "Urdu/English mix"
+
     print(f"Uploading {file_path.name}...")
     audio_file = client.files.upload(file=str(file_path))
-
-    prompt = build_prompt(language)
-    lang_display = language if language else "Urdu/English mix"
-    print(f"Transcribing with {models[0]} ({lang_display})... (this may take a minute)")
+    print(f"Transcribing with {models[0]} ({prompt_display})... (this may take a minute)")
 
     # Default output cap is 8192 tokens — enough for ~10 min of dense Urdu
     # but truncates longer audio silently. 65536 is the model's max and
@@ -337,10 +347,23 @@ def main():
         help="Gemini only: model, or comma-separated fallback list tried in order "
              "on quota errors (default: $GEMINI_MODEL or " + DEFAULT_GEMINI_MODEL + ")",
     )
+    parser.add_argument(
+        "--prompt-file", "-p",
+        type=Path,
+        help="Gemini only: text file holding the whole transcription prompt; "
+             "replaces the built-in prompt (so it can't be combined with --language)",
+    )
     args = parser.parse_args()
 
     if args.model and args.engine != "gemini":
         parser.error("--model only applies to the gemini engine")
+    if args.prompt_file:
+        if args.engine != "gemini":
+            parser.error("--prompt-file only applies to the gemini engine")
+        if args.language:
+            parser.error("--prompt-file replaces the built-in prompt; put the language in the file instead of -l")
+        if not args.prompt_file.is_file():
+            parser.error(f"prompt file '{args.prompt_file}' not found")
 
     file_path = Path(args.audio_file)
     if not file_path.exists():
@@ -354,7 +377,10 @@ def main():
             models = parse_models(
                 args.model or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
             )
-            text = transcribe_gemini(file_path, language=args.language, models=models)
+            text = transcribe_gemini(
+                file_path, language=args.language, models=models,
+                prompt_file=args.prompt_file,
+            )
 
         # Check before opening: open(..., "w") truncates immediately, so an
         # empty result (Gemini's response.text is None when it returns no
