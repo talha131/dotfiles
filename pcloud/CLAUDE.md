@@ -14,6 +14,40 @@ uploads it with rclone (`pcloud:` remote, config at `~/.config/rclone/rclone.con
 Editing `pcloud-sync.sh` or `Makefile` takes effect immediately. Editing the
 plist needs `make schedule` (in `~/pCloud`) to reinstall it.
 
+## Why it's built this way (decided 2026-12-06, don't re-propose)
+
+- **Not the pCloud desktop app:** on macOS it needs a kernel extension, and on
+  Apple Silicon that means Recovery mode and Reduced Security. Its Sync feature
+  ships in the same app.
+- **Not Google Drive:** it was considered because the desktop app syncs on its own
+  without a kernel extension, but the user chose to keep everything on pCloud,
+  where the other Calibre libraries already live (`pcloud:Books - Libraries/`).
+- **Not a cloud-mounted folder for Calibre:** Calibre's `metadata.db` is
+  SQLite and must be on a local disk. The library lives in `~/pCloud`, and
+  rclone pushes a copy up.
+- **`~/pCloud`, not `~/Documents/pCloud`:** see the macOS privacy (TCC) gotcha below.
+
+## Things outside this repo that depend on it
+
+- **Calibre's library path** is `~/pCloud/Books - Libraries/LibraryGeneral`
+  (`library_path` in `~/Library/Preferences/calibre/global.py.json`). If
+  `~/pCloud` or the library moves, switch the library in Calibre as well.
+- **rclone remote `pcloud:`** in `~/.config/rclone/rclone.conf`. It's
+  unencrypted, which the launchd job needs: an encrypted config would ask
+  for a password and fail. If the token expires: `rclone config reconnect pcloud:`.
+- **Installed plist** `~/Library/LaunchAgents/local.pcloud-sync.plist`, a
+  copy made by `make schedule`.
+
+## Testing a change
+
+1. `make dry` to check what it would change.
+2. `make sync`, then `make check` (expect `0 differences found`).
+3. `make run-now`, wait, then `make status` (expect `last exit code = 0`,
+   `last run: ok`). This proves it also works under launchd's minimal
+   environment, not just from fish.
+4. To test failure reporting, run `make check` while local and pCloud
+   differ. It should exit 1, write `last-error.log` and show a notification.
+
 ## The two sync modes — read before changing anything
 
 - **`mirror`** runs `rclone sync` on each folder in `MIRRORED` (in
