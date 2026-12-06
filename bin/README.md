@@ -72,11 +72,14 @@ defaults to Urdu/English mix). Whisper takes language codes (e.g. `en`, `ur`,
 **Long audio (Gemini only):** recordings over 11 minutes are split at pauses
 into 9–11 minute pieces, transcribed one by one, and joined. The model's
 thinking shares the output-token budget, so one long request can come back
-truncated. Needs `ffmpeg` (`brew install ffmpeg`).
+truncated. Needs `ffmpeg` (`brew install ffmpeg`). Each piece's prompt ends
+with a note that it is part *i* of *n* of one recording and may begin or end
+mid-sentence, so the model keeps the half-sentences at the joins.
 
 **Prompt file (Gemini only):** `--prompt-file rules.txt` sends the file's text
 as the whole prompt instead of the built-in one. Use it for detailed rules;
-it replaces `--language`, so put the language in the file.
+it replaces `--language`, so put the language in the file. The part note for
+split audio is still appended to it.
 
 **Model (Gemini only):** `--model`, else `$GEMINI_MODEL`, else
 `gemini-3-flash-preview`. A comma-separated list moves to the next model when

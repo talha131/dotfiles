@@ -48,10 +48,12 @@ Language: free-form string via --language (e.g. "English", "a mix of Urdu
   and English"). Defaults to a mix of Urdu and English.
 
 Long audio: anything over 11 minutes is split at pauses into 9-11 minute
-  pieces (needs ffmpeg), transcribed piece by piece, and joined.
+  pieces (needs ffmpeg), transcribed piece by piece, and joined. Each piece's
+  prompt says which part it is and that it may begin or end mid-sentence.
 
 Prompt: --prompt-file FILE sends the file's text as the whole prompt instead
   of the built-in one (use it for detailed rules; it replaces --language).
+  The part note for split audio is still added after it.
 
 Model: --model, else $GEMINI_MODEL, else gemini-3-flash-preview. Give a
   comma-separated list (e.g. "gemini-3-flash-preview,gemini-2.5-flash") to
@@ -89,6 +91,21 @@ def build_prompt(language):
         "Transcribe this audio exactly as spoken. The lecture is in a mix of Urdu and English. "
         "Keep the transcription comprehensive, including classroom management and anecdotes. "
         "Do not use timestamps. Use Urdu script for Urdu words and English script for English terms."
+    )
+
+
+def part_note(n, total):
+    """Text added to the prompt of each piece of split audio.
+
+    Without it the model treats each piece as a whole recording: it may tidy
+    up or drop the half-sentence a piece starts or ends with, or add an
+    opening or closing remark, which shows up as gaps at the joins.
+    """
+    return (
+        f"\n\nThis audio is part {n} of {total} of one longer recording. It may "
+        "begin or end in the middle of a sentence. Transcribe only what is in "
+        "this part, word for word, including any partial sentence at the start "
+        "or end."
     )
 
 
@@ -286,7 +303,8 @@ def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
                 f"Transcribing {label + ' ' if label else ''}with {models[0]} "
                 f"({prompt_display})... (this may take a minute)"
             )
-            response = generate(client, models, contents=[prompt, audio_file], config=config)
+            piece_prompt = prompt + part_note(n, len(pieces)) if len(pieces) > 1 else prompt
+            response = generate(client, models, contents=[piece_prompt, audio_file], config=config)
             usage = usage_tokens(response)
             if usage:
                 totals = [t + u for t, u in zip(totals, usage)]
