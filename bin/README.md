@@ -50,6 +50,11 @@ my-transcribe --help
 defaults to Urdu/English mix). Whisper takes language codes (e.g. `en`, `ur`,
 `auto`, defaults to auto-detect).
 
+**Long audio (Gemini only):** recordings over 11 minutes are split at pauses
+into 9–11 minute pieces, transcribed one by one, and joined. The model's
+thinking shares the output-token budget, so one long request can come back
+truncated. Needs `ffmpeg` (`brew install ffmpeg`).
+
 **Prompt file (Gemini only):** `--prompt-file rules.txt` sends the file's text
 as the whole prompt instead of the built-in one. Use it for detailed rules;
 it replaces `--language`, so put the language in the file.

@@ -7,6 +7,7 @@
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,13 @@ DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 RETRY_STATUS_CODES = {500, 502, 503, 504}
 MAX_RETRIES = 4
 RETRY_BASE_DELAY = 5  # seconds; doubles on each retry
+# Gemini audio longer than CHUNK_MAX is split into pieces of CHUNK_MIN..CHUNK_MAX
+# seconds, cut at the longest pause in that window.
+CHUNK_TARGET = 10 * 60
+CHUNK_MIN = 9 * 60
+CHUNK_MAX = 11 * 60
+PAUSE_NOISE = "-30dB"  # quieter than this counts as a pause
+PAUSE_MIN_LENGTH = 0.3  # seconds
 
 HELP_TEXT = """\
 Transcribe audio files to text.
@@ -36,6 +44,9 @@ Setup:
 
 Language: free-form string via --language (e.g. "English", "a mix of Urdu
   and English"). Defaults to a mix of Urdu and English.
+
+Long audio: anything over 11 minutes is split at pauses into 9-11 minute
+  pieces (needs ffmpeg), transcribed piece by piece, and joined.
 
 Prompt: --prompt-file FILE sends the file's text as the whole prompt instead
   of the built-in one (use it for detailed rules; it replaces --language).
@@ -163,27 +174,119 @@ def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
         prompt = build_prompt(language)
         prompt_display = language if language else "Urdu/English mix"
 
-    print(f"Uploading {file_path.name}...")
-    audio_file = client.files.upload(file=str(file_path))
-    print(f"Transcribing with {models[0]} ({prompt_display})... (this may take a minute)")
+    # Default output cap is 8192 tokens, which truncates long audio silently,
+    # so ask for the model's max of 65536. The model's thinking tokens come
+    # out of the same budget, and 8192 only covered ~10 min of dense Urdu, so
+    # 65536 is roughly 80 min at best. Long audio is therefore also split
+    # into ~10 min pieces (see plan_cuts), keeping each request well inside it.
+    config = types.GenerateContentConfig(max_output_tokens=65536)
 
-    # Default output cap is 8192 tokens — enough for ~10 min of dense Urdu
-    # but truncates longer audio silently. 65536 is the model's max and
-    # covers 8+ hours of transcription, well past the 9.5 hour audio input
-    # limit Gemini enforces anyway.
-    response = generate(
-        client,
-        models,
-        contents=[prompt, audio_file],
-        config=types.GenerateContentConfig(max_output_tokens=65536),
+    pieces_dir = tempfile.TemporaryDirectory()
+    try:
+        pieces = split_long_audio(file_path, Path(pieces_dir.name))
+        texts = []
+        totals = [0, 0, 0]
+        for n, piece in enumerate(pieces, 1):
+            label = f"part {n}/{len(pieces)}" if len(pieces) > 1 else ""
+            print(f"Uploading {label or file_path.name}...")
+            audio_file = client.files.upload(file=str(piece))
+            print(
+                f"Transcribing {label + ' ' if label else ''}with {models[0]} "
+                f"({prompt_display})... (this may take a minute)"
+            )
+            response = generate(client, models, contents=[prompt, audio_file], config=config)
+            usage = usage_tokens(response)
+            if usage:
+                totals = [t + u for t, u in zip(totals, usage)]
+            warn_if_truncated(response, label)
+            texts.append(response.text.strip())
+    finally:
+        pieces_dir.cleanup()
+
+    if any(totals):
+        print_usage(*totals)
+
+    return "\n\n".join(texts)
+
+
+def audio_duration(file_path):
+    """Return the length of the audio in seconds, or None if ffprobe can't tell."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(file_path)],
+        capture_output=True, text=True,
     )
+    try:
+        return float(result.stdout.strip())
+    except ValueError:
+        return None
 
-    usage = usage_tokens(response)
-    if usage:
-        print_usage(*usage)
-    warn_if_truncated(response)
 
-    return response.text
+def find_pauses(file_path):
+    """Return (midpoint, length) in seconds for each pause in the audio."""
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(file_path),
+         "-af", f"silencedetect=noise={PAUSE_NOISE}:d={PAUSE_MIN_LENGTH}",
+         "-f", "null", "-"],
+        capture_output=True,
+    )
+    log = result.stderr.decode("utf-8", errors="replace")
+    pauses = []
+    for end, length in re.findall(r"silence_end: ([\d.]+) \| silence_duration: ([\d.]+)", log):
+        end, length = float(end), float(length)
+        pauses.append((end - length / 2, length))
+    return pauses
+
+
+def plan_cuts(duration, pauses):
+    """Pick cut points so each piece is CHUNK_MIN..CHUNK_MAX long.
+
+    Each cut goes in the longest pause inside that window, so pieces break
+    between sentences rather than mid-word. With no pause in the window, cut
+    at CHUNK_TARGET. The last piece is whatever remains (at most CHUNK_MAX).
+    """
+    cuts = []
+    start = 0.0
+    while duration - start > CHUNK_MAX:
+        window = [p for p in pauses if start + CHUNK_MIN <= p[0] <= start + CHUNK_MAX]
+        cut = max(window, key=lambda p: p[1])[0] if window else start + CHUNK_TARGET
+        cuts.append(cut)
+        start = cut
+    return cuts
+
+
+def split_long_audio(file_path, out_dir):
+    """Return the audio files to send: the original, or ~10 min pieces of it."""
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            print(f"Error: {tool} not found. Install with: brew install ffmpeg", file=sys.stderr)
+            sys.exit(1)
+
+    duration = audio_duration(file_path)
+    if duration is None:
+        print("WARNING: couldn't read the audio length; sending it in one piece.", file=sys.stderr)
+        return [file_path]
+    if duration <= CHUNK_MAX:
+        return [file_path]
+
+    print(f"Finding pauses to split {file_path.name} ({int(duration) // 60} min)...")
+    cuts = plan_cuts(duration, find_pauses(file_path))
+    bounds = [0.0, *cuts, duration]
+
+    pieces = []
+    for n, (start, end) in enumerate(zip(bounds, bounds[1:]), 1):
+        piece = out_dir / f"part{n:03d}.flac"
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-i", str(file_path)]
+        if n < len(bounds) - 1:
+            cmd += ["-t", f"{end - start:.3f}"]
+        # 16 kHz mono FLAC: lossless at the rate Gemini downsamples to anyway.
+        cmd += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", "-y", str(piece)]
+        subprocess.run(cmd, capture_output=True, check=True)
+        pieces.append(piece)
+
+    lengths = ", ".join(f"{(e - s) / 60:.1f}" for s, e in zip(bounds, bounds[1:]))
+    print(f"Split into {len(pieces)} pieces ({lengths} min).")
+    return pieces
 
 
 def usage_tokens(response):
