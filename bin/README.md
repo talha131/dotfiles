@@ -76,6 +76,17 @@ truncated. Needs `ffmpeg` (`brew install ffmpeg`). Each piece's prompt ends
 with a note that it is part *i* of *n* of one recording and may begin or end
 mid-sentence, so the model keeps the half-sentences at the joins.
 
+**Resume (Gemini only):** each finished piece's text is kept in
+`~/.cache/my-transcribe/<audio name>-<hash>/` (or under `$XDG_CACHE_HOME`)
+until the transcript is saved, then the folder is deleted. If a run stops on
+quota, network or Ctrl-C, run the **same command** again and only the
+unfinished pieces are sent. The hash covers the audio file (path, size,
+modification time), the prompt (`--language` or `--prompt-file` text) and the
+`--model` list, so changing any of them starts fresh. (Switching `-m` to get
+past a used-up quota therefore re-sends everything; to keep the finished
+pieces, wait for the quota to reset instead.) A stopped run's folder stays
+until a run with the same settings succeeds; delete it by hand if you give up.
+
 **Prompt file (Gemini only):** `--prompt-file rules.txt` sends the file's text
 as the whole prompt instead of the built-in one. Use it for detailed rules;
 it replaces `--language`, so put the language in the file. The part note for
