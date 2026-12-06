@@ -21,6 +21,7 @@ DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 RETRY_STATUS_CODES = {500, 502, 503, 504}
 MAX_RETRIES = 4
 RETRY_BASE_DELAY = 5  # seconds; doubles on each retry
+RATE_LIMIT_DEFAULT_WAIT = 60  # seconds, for a per-minute 429 with no retryDelay
 # Gemini audio longer than CHUNK_MAX is split into pieces of CHUNK_MIN..CHUNK_MAX
 # seconds, cut at the longest pause in that window.
 CHUNK_TARGET = 10 * 60
@@ -58,6 +59,8 @@ Model: --model, else $GEMINI_MODEL, else gemini-3-flash-preview. Give a
   free-tier daily limit.
   When the last one runs out, the models this key can transcribe with are
   listed, to pick another.
+  A per-minute limit (also a 429) isn't used-up quota: the wait the error
+  asks for is waited out and the same model retried, up to 4 times.
 
 --- Whisper engine (local, default) ---
 
@@ -103,10 +106,12 @@ def generate(client, models, contents, config):
 
     - 5xx (mostly 503 "model overloaded") and empty answers are retried on
       the same model with exponential backoff (5s, 10s, 20s, 40s).
-    - A 429 means the model's quota (e.g. the free-tier daily limit) is used
-      up, so retrying the same model is pointless. The exhausted model is
-      dropped from the shared `models` list, so later calls in this run start
-      from the model that still has quota.
+    - A 429 for a per-minute limit is waited out (the retryDelay the error
+      gives) and retried on the same model.
+    - Any other 429 means the model's quota (e.g. the free-tier daily limit)
+      is used up, so retrying the same model is pointless. The exhausted
+      model is dropped from the shared `models` list, so later calls in this
+      run start from the model that still has quota.
 
     Returns a response with non-empty text, or raises.
     """
@@ -120,6 +125,16 @@ def generate(client, models, contents, config):
                 model=model, contents=contents, config=config,
             )
         except errors.APIError as e:
+            wait = per_minute_wait(e) if e.code == 429 else None
+            if wait is not None and retries < MAX_RETRIES:
+                retries += 1
+                print(
+                    f"{model}: per-minute limit (429); waiting {wait}s, then "
+                    f"retrying ({retries}/{MAX_RETRIES})...",
+                    file=sys.stderr,
+                )
+                time.sleep(wait)
+                continue
             if e.code == 429:
                 OUT_OF_QUOTA.add(model)
             if e.code == 429 and len(models) > 1:
@@ -151,6 +166,35 @@ def generate(client, models, contents, config):
             file=sys.stderr,
         )
         time.sleep(delay)
+
+
+def per_minute_wait(error):
+    """Seconds to wait if a 429 is a per-minute limit; None if it isn't.
+
+    The error body's details say which quota ran out (a QuotaFailure whose
+    quotaId reads like "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+    or "...PerDay...") and how long to wait (a RetryInfo retryDelay like
+    "37s"). A daily quota also carries a retryDelay, so the quotaId decides.
+    A 429 that names no quota, or a daily one, counts as used up.
+    """
+    try:
+        details = error.details["error"]["details"]
+    except (KeyError, TypeError):
+        return None
+    quota_ids = []
+    delay = None
+    for detail in details:
+        kind = detail.get("@type", "")
+        if kind.endswith("QuotaFailure"):
+            quota_ids += [v.get("quotaId", "") for v in detail.get("violations", [])]
+        elif kind.endswith("RetryInfo"):
+            match = re.fullmatch(r"([\d.]+)s", detail.get("retryDelay", ""))
+            if match:
+                delay = float(match.group(1))
+    if not quota_ids or any("PerMinute" not in q for q in quota_ids):
+        return None
+    # Round up and add a second, so the next call lands in the new window.
+    return int(delay or RATE_LIMIT_DEFAULT_WAIT) + 1
 
 
 # Models that can generate text but can't transcribe audio: speech output,

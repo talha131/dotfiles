@@ -83,6 +83,9 @@ it replaces `--language`, so put the language in the file.
 one runs out of quota (HTTP 429), e.g. the free-tier daily limit.
 When the last model runs out, it lists the models this key can use for
 transcription, to pick another with `-m`.
+A per-minute rate limit (also HTTP 429, told apart by the error's `quotaId`)
+is not used-up quota: it waits the `retryDelay` the error gives and retries
+the same model, up to 4 times, before treating the model as out of quota.
 Server errors (e.g. 503 overloaded) and empty answers are retried on the same
 model with backoff (5s, 10s, 20s, 40s) before giving up.
 
