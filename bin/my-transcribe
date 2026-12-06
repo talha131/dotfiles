@@ -295,7 +295,7 @@ def transcribe_gemini(file_path, language=None, models=None, prompt_file=None):
         pieces = split_long_audio(file_path, Path(pieces_dir.name))
         texts = []
         totals = [0, 0, 0]
-        for n, piece in enumerate(pieces, 1):
+        for n, (piece, _start, _end) in enumerate(pieces, 1):
             label = f"part {n}/{len(pieces)}" if len(pieces) > 1 else ""
             print(f"Uploading {label or file_path.name}...")
             audio_file = client.files.upload(file=str(piece))
@@ -366,7 +366,11 @@ def plan_cuts(duration, pauses):
 
 
 def split_long_audio(file_path, out_dir):
-    """Return the audio files to send: the original, or ~10 min pieces of it."""
+    """Return the audio to send as (file, start, end) in seconds of the original.
+
+    That is the original file whole, or ~10 min pieces of it. end is None
+    when the length couldn't be read.
+    """
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"Error: {tool} not found. Install with: brew install ffmpeg", file=sys.stderr)
@@ -375,9 +379,9 @@ def split_long_audio(file_path, out_dir):
     duration = audio_duration(file_path)
     if duration is None:
         print("WARNING: couldn't read the audio length; sending it in one piece.", file=sys.stderr)
-        return [file_path]
+        return [(file_path, 0.0, None)]
     if duration <= CHUNK_MAX:
-        return [file_path]
+        return [(file_path, 0.0, duration)]
 
     print(f"Finding pauses to split {file_path.name} ({int(duration) // 60} min)...")
     cuts = plan_cuts(duration, find_pauses(file_path))
@@ -392,7 +396,7 @@ def split_long_audio(file_path, out_dir):
         # 16 kHz mono FLAC: lossless at the rate Gemini downsamples to anyway.
         cmd += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", "-y", str(piece)]
         subprocess.run(cmd, capture_output=True, check=True)
-        pieces.append(piece)
+        pieces.append((piece, start, end))
 
     lengths = ", ".join(f"{(e - s) / 60:.1f}" for s, e in zip(bounds, bounds[1:]))
     print(f"Split into {len(pieces)} pieces ({lengths} min).")
