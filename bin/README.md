@@ -419,6 +419,8 @@ uv tool install --managed-python edge-tts
 The voices live on Microsoft's servers, so it needs internet but nothing
 downloads. `--managed-python` builds edge-tts on uv's own Python; the earlier
 pipx install broke when Homebrew upgraded Python 3.14 → 3.15 and removed 3.14.
+`uv python upgrade` brings uv's Pythons to their latest bug-fix release, and
+edge-tts picks that up without a reinstall.
 
 **Every file fails with a 403** (`WSServerHandshakeError: 403`): Microsoft
 tightened the handshake and the installed edge-tts is too old. Nothing local
