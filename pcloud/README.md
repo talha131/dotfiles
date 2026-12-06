@@ -27,6 +27,19 @@ Run these in `~/pCloud` (or anywhere with `make -C ~/pCloud <target>`):
 | `make schedule`   | Install or reload the 5-hourly job                                   |
 | `make unschedule` | Remove the job                                                       |
 
+## When it runs
+
+- Every 5 hours while you're logged in
+- At login, which also restarts the 5-hour countdown
+- Once on wake, if a run was due while the Mac slept (missed runs don't pile up)
+- Once right away whenever you run `make schedule`
+
+Manual runs don't reset the timer. If two runs overlap, the second one skips.
+
+**To change the interval:** edit `StartInterval` (in seconds) in
+`local.pcloud-sync.plist`, for example `7200` for every 2 hours. Then run `make schedule`
+to reload it. `make status` shows the current `run interval`.
+
 ## Adding a folder
 
 First decide which kind of folder it is.
