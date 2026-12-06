@@ -53,6 +53,8 @@ defaults to Urdu/English mix). Whisper takes language codes (e.g. `en`, `ur`,
 **Model (Gemini only):** `--model`, else `$GEMINI_MODEL`, else
 `gemini-3-flash-preview`. A comma-separated list moves to the next model when
 one runs out of quota (HTTP 429), e.g. the free-tier daily limit.
+Server errors (e.g. 503 overloaded) and empty answers are retried on the same
+model with backoff (5s, 10s, 20s, 40s) before giving up.
 
 **Examples:**
 

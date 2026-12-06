@@ -11,10 +11,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 WHISPER_MODEL = os.path.expanduser("~/.local/share/whisper-cpp/ggml-large-v3-turbo.bin")
 DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+RETRY_STATUS_CODES = {500, 502, 503, 504}
+MAX_RETRIES = 4
+RETRY_BASE_DELAY = 5  # seconds; doubles on each retry
 
 HELP_TEXT = """\
 Transcribe audio files to text.
@@ -78,19 +82,24 @@ def parse_models(value):
 
 
 def generate(client, models, contents, config):
-    """Call Gemini, moving to the next model in `models` on a 429.
+    """Call Gemini, retrying transient failures and moving on at quota limits.
 
-    A 429 means the model's quota (e.g. the free-tier daily limit) is used
-    up, so retrying the same model is pointless. The exhausted model is
-    dropped from the shared `models` list, so later calls in this run start
-    from the model that still has quota.
+    - 5xx (mostly 503 "model overloaded") and empty answers are retried on
+      the same model with exponential backoff (5s, 10s, 20s, 40s).
+    - A 429 means the model's quota (e.g. the free-tier daily limit) is used
+      up, so retrying the same model is pointless. The exhausted model is
+      dropped from the shared `models` list, so later calls in this run start
+      from the model that still has quota.
+
+    Returns a response with non-empty text, or raises.
     """
     from google.genai import errors
 
+    retries = 0
     while True:
         model = models[0]
         try:
-            return client.models.generate_content(
+            response = client.models.generate_content(
                 model=model, contents=contents, config=config,
             )
         except errors.APIError as e:
@@ -100,8 +109,27 @@ def generate(client, models, contents, config):
                     file=sys.stderr,
                 )
                 models.pop(0)
+                retries = 0
                 continue
-            raise
+            if e.code not in RETRY_STATUS_CODES or retries >= MAX_RETRIES:
+                raise
+            reason = f"HTTP {e.code}"
+        else:
+            if response.text and response.text.strip():
+                return response
+            if retries >= MAX_RETRIES:
+                raise RuntimeError(
+                    f"{model} returned an empty answer {retries + 1} times in a row"
+                )
+            reason = "empty answer"
+
+        delay = RETRY_BASE_DELAY * 2 ** retries
+        retries += 1
+        print(
+            f"{model}: {reason}; retrying in {delay}s ({retries}/{MAX_RETRIES})...",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
 
 
 def transcribe_gemini(file_path, language=None, models=None):
