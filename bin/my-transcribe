@@ -90,47 +90,65 @@ def transcribe_gemini(file_path, language=None):
         config=types.GenerateContentConfig(max_output_tokens=65536),
     )
 
-    # Show cost estimate
-    usage = response.usage_metadata
+    usage = usage_tokens(response)
     if usage:
-        audio_tokens = 0
-        text_tokens = 0
-        if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details:
-            for detail in usage.prompt_tokens_details:
-                if detail.modality.name == "AUDIO":
-                    audio_tokens = detail.token_count
-                else:
-                    text_tokens += detail.token_count
-        else:
-            # Fallback: treat all input as audio (overestimates slightly)
-            audio_tokens = usage.prompt_token_count
-
-        output_tokens = usage.candidates_token_count or 0
-        audio_seconds = audio_tokens / 32
-        minutes = int(audio_seconds) // 60
-        seconds = int(audio_seconds) % 60
-
-        # Pricing per 1M tokens (Gemini Flash standard tier)
-        audio_cost = audio_tokens * 0.70 / 1_000_000
-        text_cost = text_tokens * 0.10 / 1_000_000
-        output_cost = output_tokens * 0.40 / 1_000_000
-        total_cost = audio_cost + text_cost + output_cost
-
-        print(f"Audio: ~{minutes}m {seconds}s | Estimated cost: ~${total_cost:.4f}")
-
-    # Warn if Gemini hit the output cap — transcription will end mid-sentence
-    # with no indication unless we surface it. finish_reason is STOP on a
-    # clean completion and MAX_TOKENS when truncated.
-    if response.candidates:
-        finish_reason = response.candidates[0].finish_reason
-        if finish_reason is not None and finish_reason.name == "MAX_TOKENS":
-            print(
-                "WARNING: Gemini hit max_output_tokens; transcription is truncated. "
-                "Split the audio or raise max_output_tokens in the script.",
-                file=sys.stderr,
-            )
+        print_usage(*usage)
+    warn_if_truncated(response)
 
     return response.text
+
+
+def usage_tokens(response):
+    """Return (audio, text, output) token counts, or None if not reported."""
+    usage = response.usage_metadata
+    if not usage:
+        return None
+    audio_tokens = 0
+    text_tokens = 0
+    if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details:
+        for detail in usage.prompt_tokens_details:
+            if detail.modality.name == "AUDIO":
+                audio_tokens = detail.token_count
+            else:
+                text_tokens += detail.token_count
+    else:
+        # Fallback: treat all input as audio (overestimates slightly)
+        audio_tokens = usage.prompt_token_count
+    output_tokens = usage.candidates_token_count or 0
+    return audio_tokens, text_tokens, output_tokens
+
+
+def print_usage(audio_tokens, text_tokens, output_tokens):
+    """Print audio duration and a cost estimate."""
+    audio_seconds = audio_tokens / 32
+    minutes = int(audio_seconds) // 60
+    seconds = int(audio_seconds) % 60
+
+    # Pricing per 1M tokens (Gemini Flash standard tier)
+    audio_cost = audio_tokens * 0.70 / 1_000_000
+    text_cost = text_tokens * 0.10 / 1_000_000
+    output_cost = output_tokens * 0.40 / 1_000_000
+    total_cost = audio_cost + text_cost + output_cost
+
+    print(f"Audio: ~{minutes}m {seconds}s | Estimated cost: ~${total_cost:.4f}")
+
+
+def warn_if_truncated(response, label=""):
+    """Warn if Gemini hit the output cap.
+
+    The transcription would otherwise end mid-sentence with no indication.
+    finish_reason is STOP on a clean completion and MAX_TOKENS when truncated.
+    """
+    if not response.candidates:
+        return
+    finish_reason = response.candidates[0].finish_reason
+    if finish_reason is not None and finish_reason.name == "MAX_TOKENS":
+        where = f" ({label})" if label else ""
+        print(
+            f"WARNING: Gemini hit max_output_tokens{where}; transcription is truncated. "
+            "Split the audio or raise max_output_tokens in the script.",
+            file=sys.stderr,
+        )
 
 
 def transcribe_whisper(file_path, language=None):
