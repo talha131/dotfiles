@@ -1,0 +1,725 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Narrate markdown or text files to MP3, in up to three voices.
+
+    my-narrate reading.md                 # writes reading.mp3 next to it
+    my-narrate *.md                       # several at once
+    my-narrate reading.md --dry-run       # say what would happen, change nothing
+
+The markdown is the source of truth. Edit it, rerun this, get fresh audio.
+Headings are spoken, so a listener knows where they are. Paragraph and section
+gaps are real silence, so a list of separate points does not run together.
+
+Nothing is overwritten. If reading.mp3 exists the new file is reading (2).mp3.
+A file that fails is reported and the rest still run; the exit code is 1.
+
+Engines:
+
+    edge   Microsoft neural voices (edge-tts). Needs internet. The default.
+    say    The macOS speech synthesiser. Offline, instant, plainer.
+
+Casts. A change of voice always tracks the document's structure, never random:
+
+    auto     the default: try roles, then issues, and use the first that
+             actually uses every voice
+    solo     one voice throughout
+    parts    a voice per top level part
+    issues   the voice rotates at every heading below the title
+    roles    one voice reads headings, one the diagnosis, one the
+             "What you can do" advice
+
+Markup the narrator understands:
+
+    {{ur-PK-UzmaNeural: استاد جی dot app}}   one phrase in another voice
+    <!-- no-audio --> ... <!-- /no-audio -->   text that is not narrated
+
+More examples:
+
+    # instruction audio: one voice, a beat after every sentence. Leave the
+    # rate alone; slowing a neural voice is what makes it sound robotic.
+    my-narrate steps.md --voice en-US-AvaNeural --split-sentences --pause 1.0
+
+    # if you do set a rate, use the equals sign, or argparse reads -15% as a flag
+    my-narrate steps.md --rate=-15%
+
+    # audition a cast on a few blocks instead of waiting twenty minutes
+    my-narrate reading.md --cast roles --sections 2,3 --limit 7 --suffix demo
+
+    my-narrate --list-voices
+    my-narrate --list-voices --engine say
+
+Needs ffmpeg (brew install ffmpeg) and, for the edge engine,
+edge-tts (uv tool install --managed-python edge-tts).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+# Everything is resampled to this before concatenation, so that blocks from
+# either engine, in any voice, splice together without ffmpeg complaining.
+SAMPLE_RATE = 24000
+MP3_BITRATE = "64k"
+
+# Silence, in seconds, inserted around each kind of block. A deeper heading
+# gets a shorter run up, so the shape of the document is audible.
+GAP_BEFORE_HEADING = {1: 1.4, 2: 1.1, 3: 0.9}
+GAP_BEFORE_DEEPER = 0.8
+GAP_AFTER_HEADING = 0.7
+GAP_AFTER_PARAGRAPH = 0.55
+
+# The paragraph that turns an issue from diagnosis into advice. Everything from
+# here to the next heading is prescription, which the "roles" cast reads in a
+# different voice.
+ADVICE_MARKER = re.compile(r"^what you can do\b", re.IGNORECASE)
+
+# Sentence boundary, for --split-sentences. Requires the next sentence to start
+# with a capital or a quote, so "e.g. something" and "8 a.m. tomorrow" survive.
+# An abbreviation followed by a capitalised word will still split, which is
+# fine for instructions and worth checking on prose.
+SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[\"'(\[]?[A-Z0-9])")
+
+# An inline voice span, for a phrase that one voice says correctly and the
+# narrating voice does not:
+#
+#     type {{ur-PK-UzmaNeural: استاد جی}} dot app into the address bar
+#
+# No English voice has the Urdu dental ت, and edge-tts has no SSML or phoneme
+# tags, so handing the phrase to another voice is the only lever there is. Put
+# the whole phrase inside the span; splitting a name from what follows it
+# breaks one noun across two accents.
+SEGMENT_SPAN = re.compile(r"\{\{\s*([A-Za-z0-9-]+)\s*:\s*([^}]+?)\s*\}\}")
+
+# Silence left where two voices meet inside one sentence. Both clips are
+# trimmed to the word first, so this is the entire join.
+SEGMENT_PAD = 0.06
+
+# A list item. Markdown lets these sit on consecutive lines with no blank line
+# between them, and without this they collapse into one block and get read as
+# one run-on sentence. A list of four things has to sound like four things.
+BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+
+# Text that belongs in the document but not in the audio: a note about the file
+# itself, a bibliography, anything written for a reader rather than a listener.
+# An HTML comment is invisible in rendered markdown, so the document is not
+# disfigured by the marker.
+#
+#     <!-- no-audio -->
+#     Speaker notes follow the 25-slide sequence in the lecture PDF.
+#     <!-- /no-audio -->
+#
+# An unclosed marker skips to the end of the file. That is deliberate and it is
+# loud, because the block count the script prints drops immediately.
+NO_AUDIO_OPEN = re.compile(r"^\s*<!--\s*no-audio\s*-->\s*$")
+NO_AUDIO_CLOSE = re.compile(r"^\s*<!--\s*/\s*no-audio\s*-->\s*$")
+
+CASTS = ("auto", "solo", "parts", "issues", "roles")
+
+# Chosen by ear from an audition of eight; the British and newsreader voices
+# were rejected. Do not change these without auditioning replacements the same
+# way. voices[0] is the one a solo reading uses, and the one the "roles" cast
+# gives to headings.
+DEFAULT_VOICES = {
+    "edge": ["en-US-AndrewNeural", "en-US-BrianNeural", "en-US-AvaNeural"],
+    "say": ["Daniel", "Samantha", "Karen"],
+}
+
+SUFFIXES = {".md", ".markdown", ".txt"}
+
+
+@dataclass
+class Block:
+    """One spoken unit: a heading or a paragraph."""
+
+    level: int  # heading depth, 0 for a paragraph
+    text: str
+    section: int  # 1-based, incremented at every heading
+    role: str  # "heading", "prose" or "advice"
+    part: int  # 1-based, incremented at every level 1 heading
+    issue: int  # 1-based, incremented at every issue heading
+    unit: int  # 1-based, incremented at EVERY heading below the title
+
+    @property
+    def is_heading(self) -> bool:
+        return self.level > 0
+
+
+@dataclass
+class Segment:
+    """A run of words inside one block, and the voice that says it."""
+
+    text: str
+    voice: str | None  # None means "whatever voice the cast gave this block"
+
+
+def split_segments(text: str) -> list[Segment]:
+    """Break a block at its inline voice spans."""
+    segments: list[Segment] = []
+    cursor = 0
+    for span in SEGMENT_SPAN.finditer(text):
+        before = text[cursor:span.start()].strip()
+        if before:
+            segments.append(Segment(before, None))
+        segments.append(Segment(span.group(2).strip(), span.group(1)))
+        cursor = span.end()
+    tail = text[cursor:].strip()
+    if tail:
+        segments.append(Segment(tail, None))
+    return segments or [Segment(text.strip(), None)]
+
+
+# ---------------------------------------------------------------- markdown
+
+
+def strip_markdown(line: str) -> str:
+    """Turn one line of markdown into something worth reading aloud."""
+    text = line.strip()
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)  # images
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)  # links keep the label
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)  # bold
+    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"\1", text)  # italics
+    text = re.sub(r"`([^`]+)`", r"\1", text)  # code
+    text = re.sub(r"^>\s*", "", text)  # block quotes
+    text = re.sub(r"^[-*+]\s+", "", text)  # bullets
+    return text.strip()
+
+
+def issue_level(markdown: str) -> int:
+    """The heading depth that the individual issues sit at.
+
+    Readings nest differently: one puts an issue at level 2, another adds a
+    grouping level above them so its issues sit at level 3, and a reading can
+    carry one deeper heading for an aside.
+
+    So this takes the most common depth below the title, not the deepest. The
+    deepest would let a single stray subheading redefine what an issue is.
+    Ties go to the shallower depth.
+    """
+    depths = [len(match.group(1))
+              for match in re.finditer(r"^(#{1,6})\s+\S", markdown, re.MULTILINE)]
+    below_title = [depth for depth in depths if depth > 1]
+    if not below_title:
+        return max(depths) if depths else 1
+    counts = Counter(below_title)
+    most = max(counts.values())
+    return min(depth for depth, count in counts.items() if count == most)
+
+
+def parse_blocks(markdown: str) -> list[Block]:
+    """Split the reading into spoken blocks, in order."""
+    leaf = issue_level(markdown)
+    blocks: list[Block] = []
+    section = part = issue = unit = 0
+    in_advice = False
+    paragraph: list[str] = []
+
+    def flush() -> None:
+        nonlocal in_advice
+        if not paragraph:
+            return
+        text = " ".join(paragraph).strip()
+        paragraph.clear()
+        if not text:
+            return
+        if ADVICE_MARKER.match(text):
+            in_advice = True
+        blocks.append(Block(0, text, max(section, 1),
+                            "advice" if in_advice else "prose", part, issue, unit))
+
+    skipping = False
+
+    for raw in markdown.splitlines():
+        line = raw.rstrip()
+
+        if NO_AUDIO_OPEN.match(line):
+            flush()
+            skipping = True
+            continue
+        if NO_AUDIO_CLOSE.match(line):
+            paragraph.clear()
+            skipping = False
+            continue
+        if skipping:
+            continue
+
+        if not line.strip() or re.fullmatch(r"-{3,}|\*{3,}|_{3,}", line.strip()):
+            flush()
+            continue
+
+        heading = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if heading:
+            flush()
+            in_advice = False  # a heading always ends an advice run
+            section += 1
+            level = len(heading.group(1))
+            if level == 1:
+                part += 1
+                issue = 0
+                unit = 0
+            else:
+                # Every heading below the title starts a new spoken unit, which
+                # is what the "issues" cast rotates on. Without this, six goals
+                # that all sat inside one section left one voice carrying half
+                # the document.
+                unit += 1
+                if level == leaf:
+                    issue += 1
+            # A grouping heading ("The four you shape") leaves the issue
+            # counter alone. It introduces issues, it is not one.
+            text = strip_markdown(heading.group(2))
+            if text:
+                blocks.append(Block(level, text, section, "heading", part,
+                                    issue if level == leaf else 0, unit))
+            continue
+
+        # A list item starts its own block. A following unmarked line is a
+        # wrapped continuation of it and falls through to append below.
+        item = BULLET.match(line)
+        if item:
+            flush()
+            cleaned = strip_markdown(item.group(1))
+            if cleaned:
+                paragraph.append(cleaned)
+            continue
+
+        cleaned = strip_markdown(line)
+        if cleaned:
+            paragraph.append(cleaned)
+
+    flush()
+    return blocks
+
+
+def gap_before(block: Block, is_first: bool) -> float:
+    if is_first or not block.is_heading:
+        return 0.0
+    return GAP_BEFORE_HEADING.get(block.level, GAP_BEFORE_DEEPER)
+
+
+def gap_after(block: Block, paragraph_gap: float = GAP_AFTER_PARAGRAPH) -> float:
+    return GAP_AFTER_HEADING if block.is_heading else paragraph_gap
+
+
+def split_sentences(blocks: list[Block]) -> list[Block]:
+    """One sentence per block, so the gap lands after every sentence.
+
+    For instructions the listener is following along with, a beat between
+    sentences is the difference between keeping up and rewinding.
+    """
+    out: list[Block] = []
+    for block in blocks:
+        if block.is_heading:
+            out.append(block)
+            continue
+        for sentence in SENTENCE_END.split(block.text):
+            sentence = sentence.strip()
+            if sentence:
+                out.append(replace(block, text=sentence))
+    return out
+
+
+# ---------------------------------------------------------------- casting
+
+
+def assign_voices(blocks: list[Block], cast: str, voices: list[str]) -> list[str]:
+    """Choose a voice per block. A change of voice always tracks structure."""
+
+    def rotate(position: int) -> str:
+        return voices[position % len(voices)]
+
+    if cast == "solo":
+        return [voices[0] for _ in blocks]
+
+    if cast == "parts":
+        return [rotate(max(block.part - 1, 0)) for block in blocks]
+
+    if cast == "issues":
+        # Part headings and the framing text before the first section stay with
+        # the first voice, so the rotation reads as "a new section" not as noise.
+        return [voices[0] if block.unit == 0 else rotate(block.unit - 1)
+                for block in blocks]
+
+    if cast == "roles":
+        seat = {"heading": 0, "prose": 1, "advice": 2}
+        return [rotate(seat[block.role]) for block in blocks]
+
+    raise SystemExit(f"unknown cast: {cast}")
+
+
+def choose_cast(blocks: list[Block], voices: list[str]) -> str:
+    """Pick the cast that actually uses every voice.
+
+    roles needs the "What you can do" marker. A reading without one has no
+    advice blocks, so roles quietly falls back to two voices and the third
+    never speaks, which is invisible unless you read the per-voice counts.
+    So both are tried, and the first that uses every voice wins.
+    """
+    if len(voices) == 1:
+        return "solo"
+    for cast in ("roles", "issues"):
+        casting = assign_voices(blocks, cast, voices)
+        spoken = set()
+        for index, block in enumerate(blocks):
+            for segment in split_segments(block.text):
+                spoken.add(segment.voice or casting[index])
+        if set(voices) <= spoken:
+            return cast
+    return "issues"
+
+
+# ------------------------------------------------------------------ engines
+
+
+def run(cmd: list[str]) -> None:
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed: {result.stderr.strip() or result.stdout.strip()}")
+
+
+def speak_edge(text: str, out: Path, voice: str, rate: str) -> None:
+    """One block, through the Microsoft neural voices."""
+    source = out.with_suffix(".txt")
+    source.write_text(text, encoding="utf-8")
+    media = out.with_suffix(".mp3")
+    run(["edge-tts", "--voice", voice, "--rate", rate, "--file", str(source),
+         "--write-media", str(media)])
+    to_wav(media, out)
+
+
+def say_rate_wpm(rate: str) -> str:
+    """Translate the edge style percentage into words per minute for say."""
+    match = re.fullmatch(r"([+-]?\d+)%", rate.strip())
+    percent = int(match.group(1)) if match else 0
+    return str(max(80, round(175 * (1 + percent / 100))))
+
+
+def speak_say(text: str, out: Path, voice: str, rate: str) -> None:
+    """One block, through the offline macOS synthesiser."""
+    source = out.with_suffix(".txt")
+    source.write_text(text, encoding="utf-8")
+    aiff = out.with_suffix(".aiff")
+    run(["say", "-v", voice, "-r", say_rate_wpm(rate), "-f", str(source), "-o", str(aiff)])
+    to_wav(aiff, out)
+
+
+def to_wav(src: Path, out: Path) -> None:
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
+         "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(out)])
+
+
+def trim_edges(src: Path, out: Path) -> None:
+    """Cut the leading and trailing silence off a clip.
+
+    Needed only where two voices meet inside one sentence. Every clip arrives
+    with its own breath at both ends, and two of those back to back sound like
+    a stumble rather than a sentence.
+    """
+    cut = ("silenceremove=start_periods=1:start_threshold=-50dB:"
+           "start_silence=0:detection=peak,areverse,"
+           "silenceremove=start_periods=1:start_threshold=-50dB:"
+           "start_silence=0:detection=peak,areverse")
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-af", cut,
+         "-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(out)])
+
+
+def concat_wavs(pieces: list[Path], out: Path, listing: Path) -> None:
+    listing.write_text(
+        "\n".join(f"file '{piece.as_posix()}'" for piece in pieces) + "\n",
+        encoding="utf-8")
+    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+         "-i", str(listing), "-ac", "1", "-ar", str(SAMPLE_RATE),
+         "-c:a", "pcm_s16le", str(out)])
+
+
+def make_silence(seconds: float, out: Path) -> None:
+    run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+         "-i", f"anullsrc=r={SAMPLE_RATE}:cl=mono",
+         "-t", f"{seconds:.3f}", "-c:a", "pcm_s16le", str(out)])
+
+
+def duration_of(path: Path) -> float:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True, text=True, check=True)
+    return float(result.stdout.strip())
+
+
+# ------------------------------------------------------------------ subtitles
+
+
+def srt_timestamp(seconds: float) -> str:
+    ms = round(seconds * 1000)
+    hours, ms = divmod(ms, 3_600_000)
+    minutes, ms = divmod(ms, 60_000)
+    secs, ms = divmod(ms, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def write_srt(entries: list[tuple[float, float, str]], out: Path) -> None:
+    lines = []
+    for index, (start, end, text) in enumerate(entries, start=1):
+        lines.append(str(index))
+        lines.append(f"{srt_timestamp(start)} --> {srt_timestamp(end)}")
+        lines.append(text)
+        lines.append("")
+    out.write_text("\n".join(lines), encoding="utf-8")
+
+
+# ------------------------------------------------------------------- output
+
+
+def free_stem(folder: Path, stem: str, suffixes: list[str]) -> str:
+    """A stem whose files (one per suffix) are all free, numbering if needed.
+
+    Nothing is ever overwritten: if reading.mp3 or reading.srt exists, the
+    new pair becomes "reading (2).mp3" and "reading (2).srt".
+    """
+    def taken(candidate: str) -> bool:
+        return any((folder / f"{candidate}{suffix}").exists() for suffix in suffixes)
+
+    if not taken(stem):
+        return stem
+    count = 2
+    while taken(f"{stem} ({count})"):
+        count += 1
+    return f"{stem} ({count})"
+
+
+# ---------------------------------------------------------------------- main
+
+
+def list_voices(engine: str) -> int:
+    if engine == "edge":
+        subprocess.run(["edge-tts", "--list-voices"], check=False)
+    else:
+        subprocess.run(["say", "-v", "?"], check=False)
+    return 0
+
+
+def check_tools(engine: str) -> None:
+    needed = ["ffmpeg", "ffprobe"] + (["edge-tts"] if engine == "edge" else ["say"])
+    missing = [tool for tool in needed if shutil.which(tool) is None]
+    if missing:
+        raise SystemExit(
+            f"missing: {', '.join(missing)}\n"
+            "brew install ffmpeg; uv tool install --managed-python edge-tts")
+
+
+def narrate(markdown: Path, args: argparse.Namespace) -> None:
+    """One file, all the way through. Raises on failure."""
+    if args.voice:
+        voices = [args.voice]
+    elif args.voices:
+        voices = [name.strip() for name in args.voices.split(",") if name.strip()]
+    else:
+        voices = DEFAULT_VOICES[args.engine]
+    if not voices:
+        raise SystemExit("no voices given")
+
+    blocks = parse_blocks(markdown.read_text(encoding="utf-8", errors="replace"))
+    cast = "solo" if args.voice else args.cast
+    if cast == "auto":
+        cast = choose_cast(blocks, voices)
+    if cast == "solo":
+        voices = voices[:1]
+
+    if args.split_sentences:
+        blocks = split_sentences(blocks)
+    if args.sections:
+        wanted = {int(part) for part in args.sections.split(",") if part.strip()}
+        blocks = [block for block in blocks if block.section in wanted]
+    if args.limit:
+        blocks = blocks[:args.limit]
+    if not blocks:
+        raise RuntimeError("nothing to narrate")
+
+    speak = speak_edge if args.engine == "edge" else speak_say
+    casting = assign_voices(blocks, cast, voices)
+    segmented = [split_segments(block.text) for block in blocks]
+    spoken = [" ".join(segment.text for segment in parts) for parts in segmented]
+
+    def voice_of(index: int, segment: Segment) -> str:
+        return segment.voice or casting[index]
+
+    words = sum(len(text.split()) for text in spoken)
+    print(f"  {len(blocks)} blocks, {words} words, cast {cast}, rate {args.rate}")
+    tally: dict[str, int] = {}
+    for index, parts in enumerate(segmented):
+        for segment in parts:
+            name = voice_of(index, segment)
+            tally[name] = tally.get(name, 0) + 1
+    for name, share in tally.items():
+        print(f"    {name:<32} {share} segments")
+
+    stem = markdown.stem + (f".{args.suffix}" if args.suffix else "")
+    stem = free_stem(markdown.parent, stem, [".mp3", ".srt"])
+    out = markdown.parent / f"{stem}.mp3"
+    srt = markdown.parent / f"{stem}.srt"
+
+    if args.dry_run:
+        print(f"  would write {out}")
+        print(f"  would write {srt}")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+
+        silences: dict[float, Path] = {}
+
+        def silence(seconds: float) -> Path:
+            if seconds not in silences:
+                path = work / f"silence-{int(seconds * 1000)}.wav"
+                make_silence(seconds, path)
+                silences[seconds] = path
+            return silences[seconds]
+
+        plan = [(index, position, segment)
+                for index, parts in enumerate(segmented)
+                for position, segment in enumerate(parts)]
+
+        def synthesise(item: tuple[int, int, Segment]) -> None:
+            index, position, segment = item
+            speak(segment.text, work / f"seg-{index:04d}-{position:02d}.wav",
+                  voice_of(index, segment), args.rate)
+
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for _ in pool.map(synthesise, plan):
+                pass
+
+        # Collapse each block's segments into one block clip. A single segment
+        # block is moved as it is.
+        for index, parts in enumerate(segmented):
+            target = work / f"block-{index:04d}.wav"
+            if len(parts) == 1:
+                (work / f"seg-{index:04d}-00.wav").rename(target)
+                continue
+            joined: list[Path] = []
+            for position in range(len(parts)):
+                cut = work / f"trim-{index:04d}-{position:02d}.wav"
+                trim_edges(work / f"seg-{index:04d}-{position:02d}.wav", cut)
+                if joined:
+                    joined.append(silence(SEGMENT_PAD))
+                joined.append(cut)
+            concat_wavs(joined, target, work / f"join-{index:04d}.txt")
+
+        # Stitch the blocks together with real silence between them, and record
+        # where each block lands so the subtitles line up with the audio.
+        pieces: list[Path] = []
+        subtitles: list[tuple[float, float, str]] = []
+        clock = 0.0
+
+        for index, block in enumerate(blocks):
+            before = gap_before(block, is_first=index == 0)
+            if before:
+                pieces.append(silence(before))
+                clock += before
+
+            piece = work / f"block-{index:04d}.wav"
+            length = duration_of(piece)
+            names = []
+            for segment in segmented[index]:
+                short = voice_of(index, segment).split("-")[-1].replace("Neural", "")
+                if short not in names:
+                    names.append(short)
+            subtitles.append((clock, clock + length,
+                              f"[{' + '.join(names)}] {spoken[index]}"))
+            pieces.append(piece)
+            clock += length
+
+            after = gap_after(block, args.pause)
+            if after and index < len(blocks) - 1:
+                pieces.append(silence(after))
+                clock += after
+
+        listing = work / "concat.txt"
+        listing.write_text(
+            "\n".join(f"file '{piece.as_posix()}'" for piece in pieces) + "\n",
+            encoding="utf-8")
+
+        title = blocks[0].text if blocks[0].is_heading else markdown.stem
+        # Build in the temp folder and move into place at the end, so a failed
+        # run never leaves a half-written MP3 next to the markdown.
+        made = work / "out.mp3"
+        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+             "-i", str(listing), "-c:a", "libmp3lame", "-b:a", MP3_BITRATE, "-ac", "1",
+             "-metadata", f"title={title}", str(made)])
+        write_srt(subtitles, work / "out.srt")
+
+        shutil.move(str(made), out)
+        shutil.move(str(work / "out.srt"), srt)
+
+    minutes, seconds = divmod(round(clock), 60)
+    size = out.stat().st_size / 1_000_000
+    print(f"  wrote {out}  ({minutes}m {seconds}s, {size:.1f} MB)")
+    print(f"  wrote {srt}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="my-narrate", description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("markdown", nargs="*", type=Path,
+                        help="markdown or text files to narrate")
+    parser.add_argument("--engine", choices=["edge", "say"], default="edge")
+    parser.add_argument("--cast", choices=CASTS, default="auto",
+                        help="how voices are assigned to structure (default: auto)")
+    parser.add_argument("--voices", help="comma separated voices, in seat order")
+    parser.add_argument("--voice", help="shorthand for a single voice, implies --cast solo")
+    parser.add_argument("--rate", default="+0%",
+                        help="speech rate. Write it as --rate=-15%%, with the equals sign")
+    parser.add_argument("--split-sentences", action="store_true",
+                        help="one block per sentence, so a pause follows every sentence")
+    parser.add_argument("--pause", type=float, default=GAP_AFTER_PARAGRAPH,
+                        help=f"seconds of silence between blocks (default {GAP_AFTER_PARAGRAPH}). "
+                             "The voice adds its own breath, so 1.0 lands near 1.5s")
+    parser.add_argument("--sections", help="comma separated section numbers, for auditions")
+    parser.add_argument("--limit", type=int, help="stop after this many blocks")
+    parser.add_argument("--suffix", help="extra tag in the output filename")
+    parser.add_argument("--workers", type=int, default=8, help="blocks synthesised at once")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="say what would happen and change nothing")
+    parser.add_argument("--list-voices", action="store_true")
+    args = parser.parse_args()
+
+    if args.list_voices:
+        return list_voices(args.engine)
+    if not args.markdown:
+        parser.error("give at least one markdown file")
+
+    check_tools(args.engine)
+
+    failed = 0
+    for markdown in args.markdown:
+        print(markdown.name)
+        if not markdown.is_file():
+            print(f"  FAILED: no such file: {markdown}")
+            failed += 1
+            continue
+        if markdown.suffix.lower() not in SUFFIXES:
+            print(f"  FAILED: not a markdown or text file ({', '.join(sorted(SUFFIXES))})")
+            failed += 1
+            continue
+        try:
+            narrate(markdown, args)
+        except Exception as problem:  # noqa: BLE001 - one bad file must not stop the rest
+            print(f"  FAILED: {problem}")
+            failed += 1
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
