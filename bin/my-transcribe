@@ -255,6 +255,14 @@ def main():
         else:
             text = transcribe_gemini(file_path, language=args.language)
 
+        # Check before opening: open(..., "w") truncates immediately, so an
+        # empty result (Gemini's response.text is None when it returns no
+        # text parts; whisper returns "" on silence) would otherwise wipe an
+        # existing transcript from a previous run.
+        if not text or not text.strip():
+            print("Error: transcription came back empty; nothing written.", file=sys.stderr)
+            sys.exit(1)
+
         output_file_path = file_path.with_suffix('.txt')
         with open(output_file_path, "w", encoding="utf-8") as f:
             f.write(text)
